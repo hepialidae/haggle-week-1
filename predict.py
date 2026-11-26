@@ -70,5 +70,6 @@ my_pipeline.fit(x_train, y_train)
 preds = my_pipeline.predict(x_test).clip(min=0)
 
 predictions = pd.DataFrame({"project_id" : test_data.project_id, 
-                            "hours_spent" : preds})
+                            "hours_spent" : preds},
+                            index="project_id")
 predictions.to_csv("predictions.csv")
