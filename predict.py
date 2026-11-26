@@ -8,8 +8,10 @@ from xgboost import XGBRegressor
 from sklearn.metrics import root_mean_squared_log_error
 
 model = XGBRegressor(n_estimators=1000, learning_rate=0.05)
-train_data = pd.read_csv("train.csv", index_col="project_id")
-X = train_data[['num_commits', 'active_commit_days', 'project_span_days',
+train_data = pd.read_csv("train.csv")
+test_data = pd.read_csv("test.csv")
+
+all_cols = ['num_commits', 'active_commit_days', 'project_span_days',
        'commit_cadence', 'pct_commits_weekend', 'pct_commits_late_night',
        'lines_added_total', 'lines_deleted_total', 'churn_ratio',
        'median_lines_per_commit', 'max_lines_in_one_commit',
@@ -31,12 +33,14 @@ X = train_data[['num_commits', 'active_commit_days', 'project_span_days',
        'is_multiplayer', 'mentions_ai_api', 'is_clone_or_tutorial', 'stars',
        'forks', 'num_issues', 'num_pull_requests', 'num_releases',
        'is_forked_from_template', 'author_prior_projects',
-       'author_account_age_years']]
-y = train_data["hours_spent"]
+       'author_account_age_years']
+
+x_train = train_data[all_cols]
+y_train = train_data["hours_spent"]
+x_test = test_data[all_cols]
 
 categorical_cols = ['commit_cadence', 'primary_language', 'framework', 'uses_game_engine', 'has_tests', 'has_ci_config', 'has_dockerfile', 'has_backend', 'has_database', 'has_custom_art', 'readme_has_install_instructions', 'has_license', 'has_docs_folder', 'url_is_live', 'hosting_type', 'is_mobile_responsive', 'has_custom_domain', 'project_category', 'is_multiplayer', 'mentions_ai_api', 'is_clone_or_tutorial', 'is_forked_from_template', 'author_prior_projects', 'author_account_age_years']
-numerical_cols = [col for col in X.columns if col not in categorical_cols]
-
+numerical_cols = [col for col in x_train.columns if col not in categorical_cols]
 
 # Preprocessing for numerical data
 numerical_transformer = SimpleImputer(strategy='constant')
@@ -60,11 +64,11 @@ my_pipeline = Pipeline(steps=[('preprocessor', preprocessor),
                              ])
 
 # Preprocessing of training data, fit model 
-my_pipeline.fit(X, y)
+my_pipeline.fit(x_train, y_train)
 
 # Preprocessing of validation data, get predictions
-preds = my_pipeline.predict(X).clip(min=0)
+preds = my_pipeline.predict(x_test).clip(min=0)
 
-# Evaluate the model
-score = root_mean_squared_log_error(y, preds)
-print('Score:', score)
+predictions = pd.DataFrame({"project_id" : test_data.project_id, 
+                            "hours_spent" : preds})
+predictions.to_csv("predictions.csv")
