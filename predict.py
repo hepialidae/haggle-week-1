@@ -69,7 +69,6 @@ my_pipeline.fit(x_train, y_train)
 # Preprocessing of validation data, get predictions
 preds = my_pipeline.predict(x_test).clip(min=0)
 
-predictions = pd.DataFrame({"project_id" : test_data.project_id, 
-                            "hours_spent" : preds},
-                            index="project_id")
+predictions = pd.DataFrame({"hours_spent" : preds},
+                            index=test_data.project_id)
 predictions.to_csv("predictions.csv")
