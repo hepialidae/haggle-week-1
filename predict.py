@@ -6,8 +6,15 @@ from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import OneHotEncoder
 from xgboost import XGBRegressor
 from sklearn.metrics import root_mean_squared_log_error
+from sklearn.model_selection import KFold
 
-model = XGBRegressor(n_estimators=1000, learning_rate=0.05)
+model = XGBRegressor(n_estimators=1,
+                     num_parallel_tree=100,
+                     learning_rate=1,
+                     subsample=0.8,
+                     colsample_bynode=0.8,
+                     random_state=42)
+
 train_data = pd.read_csv("train.csv")
 test_data = pd.read_csv("test.csv")
 
