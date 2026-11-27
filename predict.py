@@ -4,16 +4,15 @@ from sklearn.compose import ColumnTransformer
 from sklearn.pipeline import Pipeline
 from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import OneHotEncoder
+from sklearn.preprocessing import OrdinalEncoder
 from xgboost import XGBRegressor
 from sklearn.metrics import root_mean_squared_log_error
-from sklearn.model_selection import KFold
+from sklearn.compose import TransformedTargetRegressor
+from sklearn.linear_model import RidgeCV
+import numpy as np
+from sklearn.preprocessing import QuantileTransformer
 
-model = XGBRegressor(n_estimators=1,
-                     num_parallel_tree=100,
-                     learning_rate=1,
-                     subsample=0.8,
-                     colsample_bynode=0.8,
-                     random_state=42)
+model = RidgeCV(alphas=np.logspace(-2, 4, 50))
 
 train_data = pd.read_csv("train.csv")
 test_data = pd.read_csv("test.csv")
@@ -45,8 +44,10 @@ all_cols = ['num_commits', 'active_commit_days', 'project_span_days',
 x_train = train_data[all_cols]
 y_train = train_data["hours_spent"]
 x_test = test_data[all_cols]
+y_test = test_data["hours_spent"]
 
-categorical_cols = ['commit_cadence', 'primary_language', 'framework', 'uses_game_engine', 'has_tests', 'has_ci_config', 'has_dockerfile', 'has_backend', 'has_database', 'has_custom_art', 'readme_has_install_instructions', 'has_license', 'has_docs_folder', 'url_is_live', 'hosting_type', 'is_mobile_responsive', 'has_custom_domain', 'project_category', 'is_multiplayer', 'mentions_ai_api', 'is_clone_or_tutorial', 'is_forked_from_template', 'author_prior_projects', 'author_account_age_years']
+categorical_cols = ['commit_cadence', 'primary_language', 'framework', 'uses_game_engine', 'has_tests', 'has_ci_config', 'has_dockerfile', 'has_backend', 'has_database', 'has_custom_art', 'readme_has_install_instructions', 'has_license', 'has_docs_folder', 'url_is_live', 'hosting_type', 'is_mobile_responsive', 'has_custom_domain', 'project_category', 'is_multiplayer', 'mentions_ai_api', 'is_clone_or_tutorial', 'is_forked_from_template']
+misc_cols = ['author_prior_projects', 'author_account_age_years']
 numerical_cols = [col for col in x_train.columns if col not in categorical_cols]
 
 # Preprocessing for numerical data
@@ -58,11 +59,17 @@ categorical_transformer = Pipeline(steps=[
     ('onehot', OneHotEncoder(handle_unknown='ignore'))
 ])
 
+misc_transformer = Pipeline(steps=[
+    ('imputer', SimpleImputer(strategy='most_frequent'),
+    ('ordinal', OrdinalEncoder()) )
+])
+
 # Bundle preprocessing for numerical and categorical data
 preprocessor = ColumnTransformer(
     transformers=[
         ('num', numerical_transformer, numerical_cols),
-        ('cat', categorical_transformer, categorical_cols)
+        ('cat', categorical_transformer, categorical_cols),
+        ('misc', ,misc_cols)
     ])
 
 # Bundle preprocessing and modeling code in a pipeline
@@ -70,12 +77,15 @@ my_pipeline = Pipeline(steps=[('preprocessor', preprocessor),
                               ('model', model)
                              ])
 
-# Preprocessing of training data, fit model 
-my_pipeline.fit(x_train, y_train)
+ridge_cv_with_trans_target = TransformedTargetRegressor(
+    regressor=my_pipeline, func=np.log1p, inverse_func=np.expm1, 
+    transformer=QuantileTransformer(n_quantiles=900, output_distribution="normal")
+).fit(x_train, y_train)
 
-# Preprocessing of validation data, get predictions
-preds = my_pipeline.predict(x_test).clip(min=0)
+preds = ridge_cv_with_trans_target.predict(x_test).clip(min=0)
 
-predictions = pd.DataFrame({"hours_spent" : preds},
-                            index=test_data.project_id)
-predictions.to_csv("predictions.csv")
+print("Error: " + str(root_mean_squared_log_error(y_test, preds)))
+
+# predictions = pd.DataFrame({"hours_spent" : preds},
+#                             index=test_data.project_id)
+# predictions.to_csv("predictions.csv")
