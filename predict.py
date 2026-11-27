@@ -39,7 +39,7 @@ all_cols = [c for c in train_data.columns if c not in ['hours_spent', 'project_i
 X_train = train_data[all_cols]
 y_train = train_data["hours_spent"]
 X_test = test_data[all_cols]
-y_test = test_data["hours_spent"]
+# y_test = test_data["hours_spent"]
 
 categorical_cols = [
     'commit_cadence', 'primary_language', 'framework', 'uses_game_engine',
@@ -197,8 +197,8 @@ print(f"Ensemble OOF RMSLE: {best_score:.5f}")
 # calcualate final test preds
 final_test_log = w_xgb * test_xgb + w_lgb * test_lgb + w_hgb * test_hgb
 preds = np.expm1(final_test_log).clip(min=0)
-if y_test is not None:
-    print(f"Test RMSLE: {root_mean_squared_log_error(y_test, preds):.5f}")
+# if y_test is not None:
+#     print(f"Test RMSLE: {root_mean_squared_log_error(y_test, preds):.5f}")
 
 predictions = pd.DataFrame({"hours_spent" : preds},
                             index=test_data.project_id)
