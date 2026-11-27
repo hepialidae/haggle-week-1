@@ -5,97 +5,117 @@ from sklearn.pipeline import Pipeline
 from sklearn.impute import SimpleImputer
 from xgboost import XGBRegressor
 from sklearn.metrics import root_mean_squared_log_error
-from sklearn.compose import TransformedTargetRegressor
-from sklearn.linear_model import RidgeCV
 import numpy as np
-from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, QuantileTransformer, StandardScaler
+from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder
+from sklearn.model_selection import KFold
+from sklearn.base import clone
 
-model = RidgeCV(alphas=np.logspace(-2, 4, 50))
+model = XGBRegressor(
+    n_estimators=2000,
+    learning_rate=0.03,
+    max_depth=5,
+    min_child_weight=5,
+    subsample=0.8,
+    colsample_bytree=0.7,
+    reg_alpha=1.0,
+    reg_lambda=5.0,
+    early_stopping_rounds=50,
+    eval_metric="rmse",
+    random_state=42,
+    n_jobs=-1
+)
 
-train_data = pd.read_csv("train.csv")
-test_data = pd.read_csv("test.csv")
+def add_features(df):
+    df = df.copy()
+    df['commits_per_active_day'] = df['num_commits'] / (df['active_commit_days'] + 1)
+    df['active_day_ratio'] = df['active_commit_days'] / (df['project_span_days'] + 1)
+    df['lines_per_active_day'] = df['lines_added_total'] / (df['active_commit_days'] + 1)
+    
+    df['net_lines'] = df['lines_added_total'] - df['lines_deleted_total']
+    df['non_first_commit_loc'] = df['lines_of_code'] * (1.0 - df['pct_code_in_first_commit'].fillna(0))
+    df['loc_per_file'] = df['lines_of_code'] / (df['num_source_files'] + 1)
+    
+    df['total_media_files'] = (
+        df['num_image_files'].fillna(0) + 
+        df['num_audio_files'].fillna(0) + 
+        df['num_3d_model_files'].fillna(0)
+    )
+    df['test_to_source_ratio'] = df['num_test_files'] / (df['num_source_files'] + 1)
+    return df
 
-all_cols = ['num_commits', 'active_commit_days', 'project_span_days',
-       'commit_cadence', 'pct_commits_weekend', 'pct_commits_late_night',
-       'lines_added_total', 'lines_deleted_total', 'churn_ratio',
-       'median_lines_per_commit', 'max_lines_in_one_commit',
-       'pct_code_in_first_commit', 'num_commit_authors',
-       'avg_commit_msg_length', 'pct_generic_commit_msgs', 'num_branches',
-       'num_merge_commits', 'lines_of_code', 'num_source_files',
-       'num_directories', 'max_dir_depth', 'num_languages', 'primary_language',
-       'pct_primary_language', 'num_dependencies', 'framework',
-       'uses_game_engine', 'has_tests', 'num_test_files', 'has_ci_config',
-       'has_dockerfile', 'has_backend', 'has_database', 'avg_file_length',
-       'comment_line_ratio', 'num_image_files', 'num_audio_files',
-       'num_3d_model_files', 'num_font_files', 'asset_size_mb',
-       'has_custom_art', 'readme_word_count', 'readme_num_headings',
-       'readme_num_images', 'readme_num_code_blocks',
-       'readme_has_install_instructions', 'has_license', 'has_docs_folder',
-       'url_is_live', 'hosting_type', 'page_weight_kb', 'num_js_files_loaded',
-       'num_internal_pages', 'is_mobile_responsive', 'has_custom_domain',
-       'load_time_ms', 'description_word_count', 'project_category',
-       'is_multiplayer', 'mentions_ai_api', 'is_clone_or_tutorial', 'stars',
-       'forks', 'num_issues', 'num_pull_requests', 'num_releases',
-       'is_forked_from_template', 'author_prior_projects',
-       'author_account_age_years']
+train_data = add_features(pd.read_csv("train.csv"))
+test_data = add_features(pd.read_csv("test.csv"))
 
-x_train = train_data[all_cols]
+all_cols = [c for c in train_data.columns if c not in ['hours_spent', 'project_id', 'log_hours', 'hours_bucket']]
+
+X_train = train_data[all_cols]
 y_train = train_data["hours_spent"]
-x_test = test_data[all_cols]
-y_test = test_data["hours_spent"]
+X_test = test_data[all_cols]
+# y_test = test_data["hours_spent"]
 
 categorical_cols = ['commit_cadence', 'primary_language', 'framework', 'uses_game_engine', 'has_tests', 'has_ci_config', 'has_dockerfile', 'has_backend', 'has_database', 'has_custom_art', 'readme_has_install_instructions', 'has_license', 'has_docs_folder', 'url_is_live', 'hosting_type', 'is_mobile_responsive', 'has_custom_domain', 'project_category', 'is_multiplayer', 'mentions_ai_api', 'is_clone_or_tutorial', 'is_forked_from_template']
 prior_projects = ['author_prior_projects']
 acc_years = ['author_account_age_years']
 excluded_cols = set(categorical_cols + prior_projects + acc_years)
-numerical_cols = [col for col in x_train.columns if col not in excluded_cols]
+numerical_cols = [col for col in X_train.columns if col not in excluded_cols]
 
-# Preprocessing for numerical data
-numerical_transformer = Pipeline(steps=[
-    ('imputer', SimpleImputer(strategy='constant')),
-    ('transformer', QuantileTransformer(n_quantiles=900, output_distribution="normal"))
-])
-
-# Preprocessing for categorical data
-categorical_transformer = Pipeline(steps=[
-    ('imputer', SimpleImputer(strategy='most_frequent')),
-    ('onehot', OneHotEncoder(handle_unknown='ignore'))
-])
-
-prior_projects_transformer = Pipeline(steps=[
-    ('imputer', SimpleImputer(strategy='most_frequent')),
-    ('ordinal', OrdinalEncoder(categories=[["0", "1-2", "3-5", "6+"]])),
-    ('scaler', StandardScaler())
-])
-
-acc_years_transformer = Pipeline(steps=[
-    ('imputer', SimpleImputer(strategy='most_frequent')),
-    ('ordinal', OrdinalEncoder(categories=[["<1", "1-2", "3-5", "6+"]])),
-    ('scaler', StandardScaler())
-])
-
-# Bundle preprocessing for numerical and categorical data
 preprocessor = ColumnTransformer(
     transformers=[
-        ('num', numerical_transformer, numerical_cols),
-        ('cat', categorical_transformer, categorical_cols),
-        ('pp', prior_projects_transformer, prior_projects),
-        ('ay', acc_years_transformer, acc_years)
+        ('num', SimpleImputer(strategy='median'), numerical_cols),
+        ('cat', Pipeline([
+            ('imputer', SimpleImputer(strategy='most_frequent')),
+            ('onehot', OneHotEncoder(handle_unknown='ignore', min_frequency=5))
+        ]), categorical_cols),
+        ('pp', Pipeline(steps=[
+            ('imputer', SimpleImputer(strategy='most_frequent')),
+            ('encoder', OrdinalEncoder(categories=[["0", "1-2", "3-5", "6+"]], handle_unknown='use_encoded_value', unknown_value=-1))
+        ]), prior_projects),
+        ('ay', Pipeline(steps=[
+                    ('imputer', SimpleImputer(strategy='most_frequent')),
+                    ('encoder', OrdinalEncoder(categories=[["<1", "1-2", "3-5", "6+"]], handle_unknown='use_encoded_value', unknown_value=-1))
+        ]), acc_years),
+    ]
+)
+
+kf = KFold(n_splits=5, shuffle=True, random_state=42)
+oof_log_preds = np.zeros(len(X_train))
+test_log_preds = np.zeros(len(X_test))
+
+for fold, (train_idx, val_idx) in enumerate(kf.split(X_train, y_train), 1):
+    X_tr, y_tr = X_train.iloc[train_idx], y_train.iloc[train_idx]
+    X_val, y_val = X_train.iloc[val_idx], y_train.iloc[val_idx]
+
+    # prevents data leakage
+    fold_prep = clone(preprocessor)
+    fold_model = clone(model)
+    fold_model.set_params(random_state=42 + fold)
+
+    X_val_proc = fold_prep.fit(X_tr).transform(X_val)
+
+    fold_pipeline = Pipeline(steps=[
+        ('preprocessor', fold_prep),
+        ('model', fold_model)
     ])
 
-# Bundle preprocessing and modeling code in a pipeline
-my_pipeline = Pipeline(steps=[('preprocessor', preprocessor),
-                              ('model', model)
-                             ])
+    fold_pipeline.fit(
+        X_tr, np.log1p(y_tr),
+        model__eval_set=[(X_val_proc, np.log1p(y_val))],
+        model__verbose=False
+    )
 
-ridge_cv_with_trans_target = TransformedTargetRegressor(
-    regressor=my_pipeline, func=np.log1p, inverse_func=np.expm1, 
-).fit(x_train, y_train)
+    oof_log_preds[val_idx] = fold_pipeline.predict(X_val)
+    test_log_preds += fold_pipeline.predict(X_test) / kf.n_splits
 
-preds = ridge_cv_with_trans_target.predict(x_test).clip(min=0)
+    fold_rmsle = root_mean_squared_log_error(y_val, np.expm1(oof_log_preds[val_idx]).clip(min=0))
+    print(f"Fold {fold} RMSLE: {fold_rmsle:.5f} (best iteration: {fold_model.best_iteration})")
 
-print("Error: " + str(root_mean_squared_log_error(y_test, preds)))
+oof_preds = np.expm1(oof_log_preds).clip(min=0)
+print(f"\nOverall OOF RMSLE: {root_mean_squared_log_error(y_train, oof_preds):.5f}")
 
-# predictions = pd.DataFrame({"hours_spent" : preds},
-#                             index=test_data.project_id)
-# predictions.to_csv("predictions.csv")
+preds = np.expm1(test_log_preds).clip(min=0)
+# if y_test is not None:
+#     print(f"Test RMSLE: {root_mean_squared_log_error(y_test, preds):.5f}")
+
+predictions = pd.DataFrame({"hours_spent" : preds},
+                            index=test_data.project_id)
+predictions.to_csv("predictions.csv")
