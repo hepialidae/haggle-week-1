@@ -9,6 +9,8 @@ from sklearn.pipeline import Pipeline
 from sklearn.base import clone
 from sklearn.preprocessing import TargetEncoder, OrdinalEncoder, OneHotEncoder
 from sklearn.model_selection import KFold
+from lightgbm import LGBMRegressor, early_stopping, log_evaluation
+from sklearn.ensemble import HistGradientBoostingRegressor
 
 def add_features(df):
     df = df.copy()
@@ -79,39 +81,117 @@ preprocessor = ColumnTransformer(
 
 kf = KFold(n_splits=10, shuffle=True, random_state=42)
 
-def objective_xgb(trial):
+# Suppress Optuna's per-trial info spam (optional)
+optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+# Pre-compute and cache preprocessed fold matrices once
+cached_folds = []
+for fold, (train_idx, val_idx) in enumerate(kf.split(X_train, y_train), 1):
+    X_tr = X_train.iloc[train_idx]
+    y_tr_log = np.log1p(y_train.iloc[train_idx])
+    X_va = X_train.iloc[val_idx]
+    y_va_log = np.log1p(y_train.iloc[val_idx])
+
+    prep = clone(preprocessor)
+    X_tr_p = prep.fit_transform(X_tr, y_tr_log)
+    X_va_p = prep.transform(X_va)
+
+    cached_folds.append((fold, val_idx, X_tr_p, y_tr_log, X_va_p, y_va_log))
+
+# def objective_xgb(trial):
+#     params = {
+#         "n_estimators": 3000,
+#         "learning_rate": 0.02,
+#         "max_depth": trial.suggest_int("max_depth", 3, 6),
+#         "min_child_weight": trial.suggest_int("min_child_weight", 2, 25),
+#         "subsample": trial.suggest_float("subsample", 0.6, 0.95),
+#         "colsample_bytree": trial.suggest_float("colsample_bytree", 0.4, 0.85),
+#         "reg_alpha": trial.suggest_float("reg_alpha", 1e-2, 10.0, log=True),
+#         "reg_lambda": trial.suggest_float("reg_lambda", 0.5, 25.0, log=True),
+#         "gamma": trial.suggest_float("gamma", 0.0, 0.5),
+#         "early_stopping_rounds": 50,
+#         "eval_metric": "rmse",
+#         "n_jobs": -1,
+#     }
+
+#     oof = np.zeros(len(X_train))
+#     for fold, (train_idx, val_idx) in enumerate(kf.split(X_train, y_train), 1):
+#         # Reuse pre-computed fold matrices if cached for speed
+#         X_tr, y_tr = X_train.iloc[train_idx], np.log1p(y_train.iloc[train_idx])
+#         X_va, y_va = X_train.iloc[val_idx], np.log1p(y_train.iloc[val_idx])
+
+#         prep = clone(preprocessor)
+#         X_tr_p = prep.fit_transform(X_tr, y_tr)
+#         X_va_p = prep.transform(X_va)
+
+#         model = XGBRegressor(**params, random_state=42 + fold)
+#         model.fit(X_tr_p, y_tr, eval_set=[(X_va_p, y_va)], verbose=False)
+#         oof[val_idx] = model.predict(X_va_p)
+
+#     return root_mean_squared_log_error(y_train, np.expm1(oof).clip(min=0))
+
+# study = optuna.create_study(direction="minimize")
+# study.optimize(objective_xgb, n_trials=40)
+# print("Best XGB OOF RMSLE:", study.best_value)
+# print("Best Params:", study.best_params)
+
+# def objective_lgb(trial):
+#     params = {
+#         "n_estimators": 3000,
+#         "learning_rate": 0.02,
+#         "num_leaves": trial.suggest_int("num_leaves", 7, 45),
+#         "max_depth": trial.suggest_int("max_depth", 3, 8),
+#         "min_child_samples": trial.suggest_int("min_child_samples", 5, 60),
+#         "subsample": trial.suggest_float("subsample", 0.6, 0.95),
+#         "subsample_freq": 1,
+#         "colsample_bytree": trial.suggest_float("colsample_bytree", 0.4, 0.85),
+#         "reg_alpha": trial.suggest_float("reg_alpha", 1e-2, 10.0, log=True),
+#         "reg_lambda": trial.suggest_float("reg_lambda", 0.5, 25.0, log=True),
+#         "min_split_gain": trial.suggest_float("min_split_gain", 0.0, 0.3),
+#         "n_jobs": -1,
+#         "verbose": -1,
+#     }
+
+#     oof = np.zeros(len(X_train))
+#     for fold, val_idx, X_tr_p, y_tr_log, X_va_p, y_va_log in cached_folds:
+#         model = LGBMRegressor(**params, random_state=42 + fold)
+#         model.fit(
+#             X_tr_p, y_tr_log,
+#             eval_X=X_va_p, eval_y=y_va_log,
+#             callbacks=[early_stopping(50, verbose=False), log_evaluation(0)]
+#         )
+#         oof[val_idx] = model.predict(X_va_p)
+
+#     return root_mean_squared_log_error(y_train, np.expm1(oof).clip(min=0))
+
+# study_lgb = optuna.create_study(direction="minimize")
+# study_lgb.optimize(objective_lgb, n_trials=40)
+# print("Best LGB OOF RMSLE:", study_lgb.best_value)
+# print("Best LGB Params:", study_lgb.best_params)
+
+def objective_hgb(trial):
     params = {
-        "n_estimators": 3000,
+        "max_iter": 3000,
         "learning_rate": 0.02,
-        "max_depth": trial.suggest_int("max_depth", 3, 6),
-        "min_child_weight": trial.suggest_int("min_child_weight", 2, 25),
-        "subsample": trial.suggest_float("subsample", 0.6, 0.95),
-        "colsample_bytree": trial.suggest_float("colsample_bytree", 0.4, 0.85),
-        "reg_alpha": trial.suggest_float("reg_alpha", 1e-2, 10.0, log=True),
-        "reg_lambda": trial.suggest_float("reg_lambda", 0.5, 25.0, log=True),
-        "gamma": trial.suggest_float("gamma", 0.0, 0.5),
-        "early_stopping_rounds": 50,
-        "eval_metric": "rmse",
-        "n_jobs": -1,
+        "max_leaf_nodes": trial.suggest_int("max_leaf_nodes", 7, 45),
+        "max_depth": trial.suggest_int("max_depth", 3, 8),
+        "min_samples_leaf": trial.suggest_int("min_samples_leaf", 5, 60),
+        "max_features": trial.suggest_float("max_features", 0.4, 0.9),
+        "l2_regularization": trial.suggest_float("l2_regularization", 0.5, 25.0, log=True),
+        "early_stopping": True,
+        "validation_fraction": 0.1,
+        "n_iter_no_change": 50,
     }
 
     oof = np.zeros(len(X_train))
-    for fold, (train_idx, val_idx) in enumerate(kf.split(X_train, y_train), 1):
-        # Reuse pre-computed fold matrices if cached for speed
-        X_tr, y_tr = X_train.iloc[train_idx], np.log1p(y_train.iloc[train_idx])
-        X_va, y_va = X_train.iloc[val_idx], np.log1p(y_train.iloc[val_idx])
-
-        prep = clone(preprocessor)
-        X_tr_p = prep.fit_transform(X_tr, y_tr)
-        X_va_p = prep.transform(X_va)
-
-        model = XGBRegressor(**params, random_state=42 + fold)
-        model.fit(X_tr_p, y_tr, eval_set=[(X_va_p, y_va)], verbose=False)
+    for fold, val_idx, X_tr_p, y_tr_log, X_va_p, y_va_log in cached_folds:
+        model = HistGradientBoostingRegressor(**params, random_state=42 + fold)
+        model.fit(X_tr_p, y_tr_log)
         oof[val_idx] = model.predict(X_va_p)
 
     return root_mean_squared_log_error(y_train, np.expm1(oof).clip(min=0))
 
-study = optuna.create_study(direction="minimize")
-study.optimize(objective_xgb, n_trials=40)
-print("Best XGB OOF RMSLE:", study.best_value)
-print("Best Params:", study.best_params)
+study_hgb = optuna.create_study(direction="minimize")
+study_hgb.optimize(objective_hgb, n_trials=40)
+print("Best HGB OOF RMSLE:", study_hgb.best_value)
+print("Best HGB Params:", study_hgb.best_params)
