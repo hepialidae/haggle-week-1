@@ -18,7 +18,6 @@ def add_features(train_df, test_df):
     train = train_df.copy()
     test = test_df.copy()
 
-    # 1. Group-level baselines fitted strictly on train_df (prevents leakage)
     lang_loc_med = train.groupby('primary_language')['lines_of_code'].median()
     lang_com_med = train.groupby('primary_language')['num_commits'].median()
     cat_loc_med = train.groupby('project_category')['lines_of_code'].median()
@@ -86,7 +85,7 @@ all_cols = [c for c in train_data.columns if c not in ['hours_spent', 'project_i
 X_train = train_data[all_cols]
 y_train = train_data["hours_spent"]
 X_test = test_data[all_cols]
-y_test = test_data["hours_spent"]
+# y_test = test_data["hours_spent"]
 
 categorical_cols = [
     'commit_cadence', 'primary_language', 'framework', 'uses_game_engine',
@@ -97,13 +96,15 @@ categorical_cols = [
     'is_multiplayer', 'mentions_ai_api', 'is_clone_or_tutorial',
     'is_forked_from_template'
 ]
-multi_cat_cols = ['commit_cadence', 'primary_language', 'framework', 'hosting_type', 'project_category']
-binary_cat_cols = [c for c in categorical_cols if c not in multi_cat_cols]
+multi_cat_cols = ['commit_cadence', 'primary_language', 'framework', 'hosting_type', 'project_category'] # columns with string categories
+binary_cat_cols = [c for c in categorical_cols if c not in multi_cat_cols] # true/false columns
+# two special columns with string categories that increase in magnitude
 prior_projects = ['author_prior_projects']
 acc_years = ['author_account_age_years']
 excluded_cols = set(categorical_cols + prior_projects + acc_years)
-numerical_cols = [col for col in X_train.columns if col not in excluded_cols]
+numerical_cols = [col for col in X_train.columns if col not in excluded_cols] # columns with numbers
 
+# preprocessor for data
 preprocessor = ColumnTransformer(
     transformers=[
         ('num', SimpleImputer(strategy='median'), numerical_cols),
@@ -258,6 +259,7 @@ print(f"LightGBM: {root_mean_squared_log_error(y_train, np.expm1(oof_lgb).clip(m
 print(f"HGB     : {root_mean_squared_log_error(y_train, np.expm1(oof_hgb).clip(min=0)):.5f}")
 print(f"Ridge   : {root_mean_squared_log_error(y_train, np.expm1(oof_ridge).clip(min=0)):.5f}")
 
+# calculate weighting for model results
 best_score = float("inf")
 best_weights = (1.0, 0.0, 0.0, 0.0)
 
@@ -288,6 +290,8 @@ final_test_log = (
     + w_ridge * test_ridge
 )
 preds = np.expm1(final_test_log).clip(min=y_train.min())
+# if y_test is not None:
+#   print(f"Test RMSLE: {root_mean_squared_log_error(y_test, preds):.5f}")
 
 predictions = pd.DataFrame({"hours_spent" : preds},
                             index=test_data.project_id)
