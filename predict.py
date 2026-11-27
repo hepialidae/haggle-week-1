@@ -3,14 +3,12 @@ from sklearn.impute import SimpleImputer
 from sklearn.compose import ColumnTransformer
 from sklearn.pipeline import Pipeline
 from sklearn.impute import SimpleImputer
-from sklearn.preprocessing import OneHotEncoder
-from sklearn.preprocessing import OrdinalEncoder
 from xgboost import XGBRegressor
 from sklearn.metrics import root_mean_squared_log_error
 from sklearn.compose import TransformedTargetRegressor
 from sklearn.linear_model import RidgeCV
 import numpy as np
-from sklearn.preprocessing import QuantileTransformer
+from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, QuantileTransformer, StandardScaler
 
 model = RidgeCV(alphas=np.logspace(-2, 4, 50))
 
@@ -47,11 +45,16 @@ x_test = test_data[all_cols]
 y_test = test_data["hours_spent"]
 
 categorical_cols = ['commit_cadence', 'primary_language', 'framework', 'uses_game_engine', 'has_tests', 'has_ci_config', 'has_dockerfile', 'has_backend', 'has_database', 'has_custom_art', 'readme_has_install_instructions', 'has_license', 'has_docs_folder', 'url_is_live', 'hosting_type', 'is_mobile_responsive', 'has_custom_domain', 'project_category', 'is_multiplayer', 'mentions_ai_api', 'is_clone_or_tutorial', 'is_forked_from_template']
-misc_cols = ['author_prior_projects', 'author_account_age_years']
-numerical_cols = [col for col in x_train.columns if col not in categorical_cols]
+prior_projects = ['author_prior_projects']
+acc_years = ['author_account_age_years']
+excluded_cols = set(categorical_cols + prior_projects + acc_years)
+numerical_cols = [col for col in x_train.columns if col not in excluded_cols]
 
 # Preprocessing for numerical data
-numerical_transformer = SimpleImputer(strategy='constant')
+numerical_transformer = Pipeline(steps=[
+    ('imputer', SimpleImputer(strategy='constant')),
+    ('transformer', QuantileTransformer(n_quantiles=900, output_distribution="normal"))
+])
 
 # Preprocessing for categorical data
 categorical_transformer = Pipeline(steps=[
@@ -59,9 +62,16 @@ categorical_transformer = Pipeline(steps=[
     ('onehot', OneHotEncoder(handle_unknown='ignore'))
 ])
 
-misc_transformer = Pipeline(steps=[
-    ('imputer', SimpleImputer(strategy='most_frequent'),
-    ('ordinal', OrdinalEncoder()) )
+prior_projects_transformer = Pipeline(steps=[
+    ('imputer', SimpleImputer(strategy='most_frequent')),
+    ('ordinal', OrdinalEncoder(categories=[["0", "1-2", "3-5", "6+"]])),
+    ('scaler', StandardScaler())
+])
+
+acc_years_transformer = Pipeline(steps=[
+    ('imputer', SimpleImputer(strategy='most_frequent')),
+    ('ordinal', OrdinalEncoder(categories=[["<1", "1-2", "3-5", "6+"]])),
+    ('scaler', StandardScaler())
 ])
 
 # Bundle preprocessing for numerical and categorical data
@@ -69,7 +79,8 @@ preprocessor = ColumnTransformer(
     transformers=[
         ('num', numerical_transformer, numerical_cols),
         ('cat', categorical_transformer, categorical_cols),
-        ('misc', ,misc_cols)
+        ('pp', prior_projects_transformer, prior_projects),
+        ('ay', acc_years_transformer, acc_years)
     ])
 
 # Bundle preprocessing and modeling code in a pipeline
@@ -79,7 +90,6 @@ my_pipeline = Pipeline(steps=[('preprocessor', preprocessor),
 
 ridge_cv_with_trans_target = TransformedTargetRegressor(
     regressor=my_pipeline, func=np.log1p, inverse_func=np.expm1, 
-    transformer=QuantileTransformer(n_quantiles=900, output_distribution="normal")
 ).fit(x_train, y_train)
 
 preds = ridge_cv_with_trans_target.predict(x_test).clip(min=0)
