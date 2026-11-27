@@ -78,7 +78,6 @@ def add_features(train_df, test_df):
 
 train_data = pd.read_csv("train.csv")
 test_data = pd.read_csv("test.csv")
-train_data, test_data = add_features(train_data, test_data)
 
 all_cols = [c for c in train_data.columns if c not in ['hours_spent', 'project_id', 'log_hours', 'hours_bucket']]
 
@@ -101,8 +100,9 @@ binary_cat_cols = [c for c in categorical_cols if c not in multi_cat_cols] # tru
 # two special columns with string categories that increase in magnitude
 prior_projects = ['author_prior_projects']
 acc_years = ['author_account_age_years']
+sample_tr, _ = add_features(X_train.iloc[:5], X_test.iloc[:5])
 excluded_cols = set(categorical_cols + prior_projects + acc_years)
-numerical_cols = [col for col in X_train.columns if col not in excluded_cols] # columns with numbers
+numerical_cols = [col for col in sample_tr.columns if col not in excluded_cols] # columns with numbers
 
 # preprocessor for data
 preprocessor = ColumnTransformer(
@@ -153,14 +153,24 @@ for seed in SEEDS:
     seed_oof_ridge = np.zeros(len(X_train))
 
     for fold, (train_idx, val_idx) in enumerate(skf.split(X_train, y_bins), 1):
-        X_train_subset, y_train_subset = X_train.iloc[train_idx], y_train.iloc[train_idx]
-        X_val_subset, y_val_subset = X_train.iloc[val_idx], y_train.iloc[val_idx]
+        X_tr_raw = X_train.iloc[train_idx]
+        X_va_raw = X_train.iloc[val_idx]
+        y_tr_log = np.log1p(y_train.iloc[train_idx])
+        y_val_log = np.log1p(y_train.iloc[val_idx])
 
-        y_tr_log = np.log1p(y_train_subset)
-        y_val_log = np.log1p(y_val_subset)
+        # fold-specific group medians
+        X_train_subset, X_val_subset = add_features(X_tr_raw, X_va_raw)
+        _, X_test_subset = add_features(X_tr_raw, X_test)
 
         fold_prep = clone(preprocessor)
-        # Update TargetEncoder internal CV seed to match the outer seed
+        fold_prep.set_params(multi__cv=KFold(n_splits=N_SPLITS, shuffle=True, random_state=seed))
+
+        X_tr_proc = fold_prep.fit_transform(X_train_subset, y_tr_log)
+        X_val_proc = fold_prep.transform(X_val_subset)
+        X_test_proc = fold_prep.transform(X_test_subset)
+
+        fold_prep = clone(preprocessor)
+        # update TargetEncoder to match the outer seed, just in case
         fold_prep.set_params(multi__cv=KFold(n_splits=N_SPLITS, shuffle=True, random_state=seed))
 
         X_tr_proc = fold_prep.fit_transform(X_train_subset, y_tr_log)
@@ -172,12 +182,12 @@ for seed in SEEDS:
             n_estimators=2500,
             learning_rate=0.02,
             max_depth=6,
-            min_child_weight=10,
-            subsample=0.7044451261223164,
-            colsample_bytree=0.5966864800913498,
-            reg_alpha=1.5731152675025417,
-            reg_lambda=3.187100422401212,
-            gamma=0.32392812116706515,
+            min_child_weight=15,
+            subsample=0.7093830572339139,
+            colsample_bytree=0.47095831546896155,
+            reg_alpha=0.8140744605356925,
+            reg_lambda=0.6914249573530974,
+            gamma=0.07496789947467897,
             early_stopping_rounds=50,
             eval_metric="rmse",
             random_state=seed + fold,
