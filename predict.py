@@ -8,31 +8,77 @@ from xgboost import XGBRegressor
 from sklearn.metrics import root_mean_squared_log_error
 from sklearn.base import clone
 from sklearn.preprocessing import TargetEncoder, OrdinalEncoder, OneHotEncoder
-from sklearn.model_selection import KFold
 from lightgbm import LGBMRegressor, early_stopping, log_evaluation
 from scipy.optimize import minimize
 from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.model_selection import KFold, StratifiedKFold
 
-def add_features(df):
-    df = df.copy()
-    df['commits_per_active_day'] = df['num_commits'] / (df['active_commit_days'] + 1)
-    df['active_day_ratio'] = df['active_commit_days'] / (df['project_span_days'] + 1)
-    df['lines_per_active_day'] = df['lines_added_total'] / (df['active_commit_days'] + 1)
-    
-    df['net_lines'] = df['lines_added_total'] - df['lines_deleted_total']
-    df['non_first_commit_loc'] = df['lines_of_code'] * (1.0 - df['pct_code_in_first_commit'].fillna(0))
-    df['loc_per_file'] = df['lines_of_code'] / (df['num_source_files'] + 1)
-    
-    df['total_media_files'] = (
-        df['num_image_files'].fillna(0) + 
-        df['num_audio_files'].fillna(0) + 
-        df['num_3d_model_files'].fillna(0)
-    )
-    df['test_to_source_ratio'] = df['num_test_files'] / (df['num_source_files'] + 1)
-    return df
+def add_features(train_df, test_df):
+    train = train_df.copy()
+    test = test_df.copy()
 
-train_data = add_features(pd.read_csv("train.csv"))
-test_data = add_features(pd.read_csv("test.csv"))
+    # 1. Group-level baselines fitted strictly on train_df (prevents leakage)
+    lang_loc_med = train.groupby('primary_language')['lines_of_code'].median()
+    lang_com_med = train.groupby('primary_language')['num_commits'].median()
+    cat_loc_med = train.groupby('project_category')['lines_of_code'].median()
+
+    global_loc_med = train['lines_of_code'].median()
+    global_com_med = train['num_commits'].median()
+
+    for df in (train, test):
+        df['commits_per_active_day'] = df['num_commits'] / (df['active_commit_days'] + 1)
+        df['active_day_ratio'] = df['active_commit_days'] / (df['project_span_days'] + 1)
+        df['lines_per_active_day'] = df['lines_added_total'] / (df['active_commit_days'] + 1)
+        df['avg_lines_per_commit'] = df['lines_added_total'] / (df['num_commits'] + 1)
+        df['burstiness'] = df['max_lines_in_one_commit'] / (df['lines_added_total'] + 1)
+        df['weekend_night_intensity'] = (
+            df['pct_commits_weekend'].fillna(0) + df['pct_commits_late_night'].fillna(0)
+        ) * df['active_commit_days']
+
+        df['net_lines'] = df['lines_added_total'] - df['lines_deleted_total']
+        df['rewrite_intensity'] = (
+            df['lines_added_total'] + df['lines_deleted_total']
+        ) / (df['lines_of_code'] + 1)
+        df['non_first_commit_loc'] = df['lines_of_code'] * (
+            1.0 - df['pct_code_in_first_commit'].fillna(0)
+        )
+        df['effective_human_lines'] = (
+            df['lines_added_total']
+            * (1.0 - df['pct_code_in_first_commit'].fillna(0))
+            * (1.0 - df['pct_generic_commit_msgs'].fillna(0))
+        )
+        df['human_written_code_proxy'] = df['lines_added_total'] / (df['num_dependencies'] + 1)
+        df['loc_per_file'] = df['lines_of_code'] / (df['num_source_files'] + 1)
+
+        mapped_lang_loc = df['primary_language'].map(lang_loc_med).fillna(global_loc_med)
+        mapped_lang_com = df['primary_language'].map(lang_com_med).fillna(global_com_med)
+        mapped_cat_loc = df['project_category'].map(cat_loc_med).fillna(global_loc_med)
+
+        df['loc_vs_lang_median'] = df['lines_of_code'] / (mapped_lang_loc + 1)
+        df['commits_vs_lang_median'] = df['num_commits'] / (mapped_lang_com + 1)
+        df['loc_vs_cat_median'] = df['lines_of_code'] / (mapped_cat_loc + 1)
+
+        df['total_media_files'] = (
+            df['num_image_files'].fillna(0)
+            + df['num_audio_files'].fillna(0)
+            + df['num_3d_model_files'].fillna(0)
+        )
+        df['test_to_source_ratio'] = df['num_test_files'] / (df['num_source_files'] + 1)
+        df['readme_to_loc_ratio'] = df['readme_word_count'] / (df['lines_of_code'] + 1)
+        df['maintenance_activity'] = (
+            df['num_issues'].fillna(0)
+            + df['num_pull_requests'].fillna(0)
+            + df['num_releases'].fillna(0)
+        )
+
+        for col in ['lines_of_code', 'lines_added_total', 'num_commits', 'stars', 'page_weight_kb']:
+            df[f'log1p_{col}'] = np.log1p(df[col].clip(lower=0))
+
+    return train, test
+
+train_data = pd.read_csv("train.csv")
+test_data = pd.read_csv("test.csv")
+train_data, test_data = add_features(train_data, test_data)
 
 all_cols = [c for c in train_data.columns if c not in ['hours_spent', 'project_id', 'log_hours', 'hours_bucket']]
 
@@ -80,7 +126,10 @@ preprocessor = ColumnTransformer(
     ]
 )
 
-kf = KFold(n_splits=10, shuffle=True, random_state=42)
+num_bins = 15
+y_bins = pd.qcut(np.log1p(y_train), q=num_bins, labels=False, duplicates="drop")
+
+skf = StratifiedKFold(n_splits=10, shuffle=True, random_state=42)
 
 # creates "empty" oof and test preds first
 oof_xgb = np.zeros(len(X_train))
@@ -91,7 +140,7 @@ test_xgb = np.zeros(len(X_test))
 test_lgb = np.zeros(len(X_test))
 test_hgb = np.zeros(len(X_test))
 
-for fold, (train_idx, val_idx) in enumerate(kf.split(X_train, y_train), 1):
+for fold, (train_idx, val_idx) in enumerate(skf.split(X_train, y_bins), 1):
     X_train_subset, y_train_subset = X_train.iloc[train_idx], y_train.iloc[train_idx]
     X_val_subset, y_val_subset = X_train.iloc[val_idx], y_train.iloc[val_idx]
 
@@ -121,7 +170,7 @@ for fold, (train_idx, val_idx) in enumerate(kf.split(X_train, y_train), 1):
     )
     xgb.fit(X_tr_proc, y_tr_log, eval_set=[(X_val_proc, y_val_log)], verbose=False)
     oof_xgb[val_idx] = xgb.predict(X_val_proc)
-    test_xgb += xgb.predict(X_test_proc) / kf.n_splits
+    test_xgb += xgb.predict(X_test_proc) / skf.n_splits
 
     # lightgbm model
     lgb = LGBMRegressor(
@@ -146,7 +195,7 @@ for fold, (train_idx, val_idx) in enumerate(kf.split(X_train, y_train), 1):
         callbacks=[early_stopping(50, verbose=False), log_evaluation(0)]
     )
     oof_lgb[val_idx] = lgb.predict(X_val_proc)
-    test_lgb += lgb.predict(X_test_proc) / kf.n_splits
+    test_lgb += lgb.predict(X_test_proc) / skf.n_splits
 
     # hgb model
     hgb = HistGradientBoostingRegressor(
@@ -157,14 +206,14 @@ for fold, (train_idx, val_idx) in enumerate(kf.split(X_train, y_train), 1):
         min_samples_leaf=60,
         l2_regularization=14.096697905345273,
         early_stopping=True,
-        validation_fraction=0.1,  # uses n_iter_no_change on training or pass custom val
+        validation_fraction=None,  # uses n_iter_no_change on training or pass custom val
         n_iter_no_change=50,
         random_state=42 + fold,
         max_features=0.6234229685371419
     )
-    hgb.fit(X_tr_proc, y_tr_log)
+    hgb.fit(X_val=X_tr_proc, y_val=y_tr_log)
     oof_hgb[val_idx] = hgb.predict(X_val_proc)
-    test_hgb += hgb.predict(X_test_proc) / kf.n_splits
+    test_hgb += hgb.predict(X_test_proc) / skf.n_splits
 
     print(
         f"Fold {fold} | "
