@@ -6,7 +6,7 @@ from sklearn.impute import SimpleImputer
 from xgboost import XGBRegressor
 from sklearn.metrics import root_mean_squared_log_error
 import numpy as np
-from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder
+from sklearn.preprocessing import TargetEncoder, OrdinalEncoder
 from sklearn.model_selection import KFold
 from sklearn.base import clone
 
@@ -64,7 +64,9 @@ preprocessor = ColumnTransformer(
         ('num', SimpleImputer(strategy='median'), numerical_cols),
         ('cat', Pipeline([
             ('imputer', SimpleImputer(strategy='most_frequent')),
-            ('onehot', OneHotEncoder(handle_unknown='ignore', min_frequency=5))
+            ('onehot', TargetEncoder(target_type="continuous", smooth="auto", 
+                                     cv=KFold(n_splits=10, shuffle=True, random_state=42))
+        )
         ]), categorical_cols),
         ('pp', Pipeline(steps=[
             ('imputer', SimpleImputer(strategy='most_frequent')),
@@ -77,20 +79,22 @@ preprocessor = ColumnTransformer(
     ]
 )
 
-kf = KFold(n_splits=5, shuffle=True, random_state=42)
+kf = KFold(n_splits=10, shuffle=True, random_state=42)
+# creates "empty" oof and test preds first
 oof_log_preds = np.zeros(len(X_train))
 test_log_preds = np.zeros(len(X_test))
 
 for fold, (train_idx, val_idx) in enumerate(kf.split(X_train, y_train), 1):
-    X_tr, y_tr = X_train.iloc[train_idx], y_train.iloc[train_idx]
-    X_val, y_val = X_train.iloc[val_idx], y_train.iloc[val_idx]
+    X_train_subset, y_train_subset = X_train.iloc[train_idx], y_train.iloc[train_idx]
+    X_val_subset, y_val_subset = X_train.iloc[val_idx], y_train.iloc[val_idx]
 
     # prevents data leakage
     fold_prep = clone(preprocessor)
     fold_model = clone(model)
     fold_model.set_params(random_state=42 + fold)
 
-    X_val_proc = fold_prep.fit(X_tr).transform(X_val)
+    # trains preprocessor, then processes X_val_subset
+    X_val_proc = fold_prep.fit(X_train_subset, np.log1p(y_train_subset)).transform(X_val_subset)
 
     fold_pipeline = Pipeline(steps=[
         ('preprocessor', fold_prep),
@@ -98,15 +102,15 @@ for fold, (train_idx, val_idx) in enumerate(kf.split(X_train, y_train), 1):
     ])
 
     fold_pipeline.fit(
-        X_tr, np.log1p(y_tr),
-        model__eval_set=[(X_val_proc, np.log1p(y_val))],
+        X_train_subset, np.log1p(y_train_subset), # a little edit to y_train_subset first
+        model__eval_set=[(X_val_proc, np.log1p(y_val_subset))],
         model__verbose=False
     )
 
-    oof_log_preds[val_idx] = fold_pipeline.predict(X_val)
-    test_log_preds += fold_pipeline.predict(X_test) / kf.n_splits
+    oof_log_preds[val_idx] = fold_pipeline.predict(X_val_subset) # runs models on the validation subset in this fold
+    test_log_preds += fold_pipeline.predict(X_test) / kf.n_splits # adds this fold's model's preds to test preds
 
-    fold_rmsle = root_mean_squared_log_error(y_val, np.expm1(oof_log_preds[val_idx]).clip(min=0))
+    fold_rmsle = root_mean_squared_log_error(y_val_subset, np.expm1(oof_log_preds[val_idx]).clip(min=0))
     print(f"Fold {fold} RMSLE: {fold_rmsle:.5f} (best iteration: {fold_model.best_iteration})")
 
 oof_preds = np.expm1(oof_log_preds).clip(min=0)
