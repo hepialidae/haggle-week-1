@@ -7,11 +7,12 @@ from sklearn.impute import SimpleImputer
 from xgboost import XGBRegressor
 from sklearn.metrics import root_mean_squared_log_error
 from sklearn.base import clone
-from sklearn.preprocessing import TargetEncoder, OrdinalEncoder, OneHotEncoder
 from lightgbm import LGBMRegressor, early_stopping, log_evaluation
 from scipy.optimize import minimize
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.model_selection import KFold, StratifiedKFold
+from sklearn.linear_model import RidgeCV
+from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, QuantileTransformer, StandardScaler, TargetEncoder
 
 def add_features(train_df, test_df):
     train = train_df.copy()
@@ -85,7 +86,7 @@ all_cols = [c for c in train_data.columns if c not in ['hours_spent', 'project_i
 X_train = train_data[all_cols]
 y_train = train_data["hours_spent"]
 X_test = test_data[all_cols]
-# y_test = test_data["hours_spent"]
+y_test = test_data["hours_spent"]
 
 categorical_cols = [
     'commit_cadence', 'primary_language', 'framework', 'uses_game_engine',
@@ -126,128 +127,167 @@ preprocessor = ColumnTransformer(
     ]
 )
 
-num_bins = 15
-y_bins = pd.qcut(np.log1p(y_train), q=num_bins, labels=False, duplicates="drop")
+SEEDS = [42, 2026, 777]
+N_SPLITS = 10
+y_bins = pd.qcut(np.log1p(y_train), q=15, labels=False, duplicates="drop")
 
-skf = StratifiedKFold(n_splits=10, shuffle=True, random_state=42)
-
-# creates "empty" oof and test preds first
+# create empty variables, results will be averaged across all seeds
 oof_xgb = np.zeros(len(X_train))
 oof_lgb = np.zeros(len(X_train))
 oof_hgb = np.zeros(len(X_train))
+oof_ridge = np.zeros(len(X_train))
 
 test_xgb = np.zeros(len(X_test))
 test_lgb = np.zeros(len(X_test))
 test_hgb = np.zeros(len(X_test))
+test_ridge = np.zeros(len(X_test))
 
-for fold, (train_idx, val_idx) in enumerate(skf.split(X_train, y_bins), 1):
-    X_train_subset, y_train_subset = X_train.iloc[train_idx], y_train.iloc[train_idx]
-    X_val_subset, y_val_subset = X_train.iloc[val_idx], y_train.iloc[val_idx]
+for seed in SEEDS:
+    print(f"\n========== Running Seed {seed} ==========")
+    skf = StratifiedKFold(n_splits=N_SPLITS, shuffle=True, random_state=seed)
 
-    y_tr_log = np.log1p(y_train_subset)
-    y_val_log = np.log1p(y_val_subset)
+    seed_oof_xgb = np.zeros(len(X_train))
+    seed_oof_lgb = np.zeros(len(X_train))
+    seed_oof_hgb = np.zeros(len(X_train))
+    seed_oof_ridge = np.zeros(len(X_train))
 
-    fold_prep = clone(preprocessor)
-    X_tr_proc = fold_prep.fit_transform(X_train_subset, y_tr_log)
-    X_val_proc = fold_prep.transform(X_val_subset)
-    X_test_proc = fold_prep.transform(X_test)
+    for fold, (train_idx, val_idx) in enumerate(skf.split(X_train, y_bins), 1):
+        X_train_subset, y_train_subset = X_train.iloc[train_idx], y_train.iloc[train_idx]
+        X_val_subset, y_val_subset = X_train.iloc[val_idx], y_train.iloc[val_idx]
 
-    # xgboost model
-    xgb = XGBRegressor(
-        n_estimators=2500,
-        learning_rate=0.03,
-        max_depth=6,
-        min_child_weight=10,
-        subsample=0.7044451261223164,
-        colsample_bytree=0.5966864800913498,
-        reg_alpha=1.5731152675025417,
-        reg_lambda=3.187100422401212,
-        gamma=0.32392812116706515,
-        early_stopping_rounds=50,
-        eval_metric="rmse",
-        random_state=42 + fold,
-        n_jobs=-1
-    )
-    xgb.fit(X_tr_proc, y_tr_log, eval_set=[(X_val_proc, y_val_log)], verbose=False)
-    oof_xgb[val_idx] = xgb.predict(X_val_proc)
-    test_xgb += xgb.predict(X_test_proc) / skf.n_splits
+        y_tr_log = np.log1p(y_train_subset)
+        y_val_log = np.log1p(y_val_subset)
 
-    # lightgbm model
-    lgb = LGBMRegressor(
-        n_estimators=2500,
-        learning_rate=0.03,
-        num_leaves=34,
-        max_depth=8,
-        min_child_samples=15,
-        subsample=0.7345974726252293,
-        subsample_freq=1,
-        colsample_bytree=0.6380294987468372,
-        reg_alpha=0.8048789579299498,
-        reg_lambda=0.7040111764449503,
-        min_split_gain=0.003861879366506991,
-        random_state=42 + fold,
-        n_jobs=-1,
-        verbose=-1
-    )
-    lgb.fit(
-        X_tr_proc, y_tr_log,
-        eval_X=X_val_proc, eval_y=y_val_log,
-        callbacks=[early_stopping(50, verbose=False), log_evaluation(0)]
-    )
-    oof_lgb[val_idx] = lgb.predict(X_val_proc)
-    test_lgb += lgb.predict(X_test_proc) / skf.n_splits
+        fold_prep = clone(preprocessor)
+        # Update TargetEncoder internal CV seed to match the outer seed
+        fold_prep.set_params(multi__cv=KFold(n_splits=N_SPLITS, shuffle=True, random_state=seed))
 
-    # hgb model
-    hgb = HistGradientBoostingRegressor(
-        max_iter=2000,
-        learning_rate=0.03,
-        max_leaf_nodes=34,
-        max_depth=8,
-        min_samples_leaf=60,
-        l2_regularization=14.096697905345273,
-        early_stopping=True,
-        validation_fraction=None,  # uses n_iter_no_change on training or pass custom val
-        n_iter_no_change=50,
-        random_state=42 + fold,
-        max_features=0.6234229685371419
-    )
-    hgb.fit(X_val=X_tr_proc, y_val=y_tr_log)
-    oof_hgb[val_idx] = hgb.predict(X_val_proc)
-    test_hgb += hgb.predict(X_test_proc) / skf.n_splits
+        X_tr_proc = fold_prep.fit_transform(X_train_subset, y_tr_log)
+        X_val_proc = fold_prep.transform(X_val_subset)
+        X_test_proc = fold_prep.transform(X_test)
+
+        # xgboost model
+        xgb = XGBRegressor(
+            n_estimators=2500,
+            learning_rate=0.02,
+            max_depth=6,
+            min_child_weight=10,
+            subsample=0.7044451261223164,
+            colsample_bytree=0.5966864800913498,
+            reg_alpha=1.5731152675025417,
+            reg_lambda=3.187100422401212,
+            gamma=0.32392812116706515,
+            early_stopping_rounds=50,
+            eval_metric="rmse",
+            random_state=seed + fold,
+            n_jobs=-1
+        )
+        xgb.fit(X_tr_proc, y_tr_log, eval_set=[(X_val_proc, y_val_log)], verbose=False)
+        seed_oof_xgb[val_idx] = xgb.predict(X_val_proc)
+        test_xgb += xgb.predict(X_test_proc) / (N_SPLITS * len(SEEDS))
+
+        # lightgbm model
+        lgb = LGBMRegressor(
+            n_estimators=2500,
+            learning_rate=0.02,
+            num_leaves=34,
+            max_depth=8,
+            min_child_samples=15,
+            subsample=0.7345974726252293,
+            subsample_freq=1,
+            colsample_bytree=0.6380294987468372,
+            reg_alpha=0.8048789579299498,
+            reg_lambda=0.7040111764449503,
+            min_split_gain=0.003861879366506991,
+            random_state=seed + fold,
+            n_jobs=-1,
+            verbose=-1
+        )
+        lgb.fit(
+            X_tr_proc, y_tr_log,
+            eval_X=X_val_proc, eval_y=y_val_log,
+            callbacks=[early_stopping(50, verbose=False), log_evaluation(0)]
+        )
+        seed_oof_lgb[val_idx] = lgb.predict(X_val_proc)
+        test_lgb += lgb.predict(X_test_proc) / (N_SPLITS * len(SEEDS))
+
+        # hgb model
+        hgb = HistGradientBoostingRegressor(
+            max_iter=2500,
+            learning_rate=0.02,
+            max_leaf_nodes=34,
+            max_depth=8,
+            min_samples_leaf=60,
+            l2_regularization=14.096697905345273,
+            early_stopping=True,
+            validation_fraction=None,
+            n_iter_no_change=50,
+            random_state=seed + fold,
+            max_features=0.6234229685371419
+        )
+        hgb.fit(X_tr_proc, y_tr_log, X_val=X_val_proc, y_val=y_val_log)
+        seed_oof_hgb[val_idx] = hgb.predict(X_val_proc)
+        test_hgb += hgb.predict(X_test_proc) / (N_SPLITS * len(SEEDS))
+
+        # ridgeCV model
+        ridge_pipe = Pipeline([
+            ('qt', QuantileTransformer(n_quantiles=min(500, len(X_tr_proc)), output_distribution='normal', random_state=seed)),
+            ('scaler', StandardScaler()),
+            ('ridge', RidgeCV(alphas=np.logspace(-1, 4, 30)))
+        ])
+        ridge_pipe.fit(X_tr_proc, y_tr_log)
+        seed_oof_ridge[val_idx] = ridge_pipe.predict(X_val_proc)
+        test_ridge += ridge_pipe.predict(X_test_proc) / (N_SPLITS * len(SEEDS))
+
+    oof_xgb += seed_oof_xgb / len(SEEDS)
+    oof_lgb += seed_oof_lgb / len(SEEDS)
+    oof_hgb += seed_oof_hgb / len(SEEDS)
+    oof_ridge += seed_oof_ridge / len(SEEDS)
 
     print(
-        f"Fold {fold} | "
-        f"XGB: {root_mean_squared_log_error(y_val_subset, np.expm1(oof_xgb[val_idx]).clip(min=0)):.5f} | "
-        f"LGB: {root_mean_squared_log_error(y_val_subset, np.expm1(oof_lgb[val_idx]).clip(min=0)):.5f} | "
-        f"HGB: {root_mean_squared_log_error(y_val_subset, np.expm1(oof_hgb[val_idx]).clip(min=0)):.5f}"
+        f"Seed {seed} OOF | "
+        f"XGB: {root_mean_squared_log_error(y_train, np.expm1(seed_oof_xgb).clip(min=0)):.5f} | "
+        f"LGB: {root_mean_squared_log_error(y_train, np.expm1(seed_oof_lgb).clip(min=0)):.5f} | "
+        f"HGB: {root_mean_squared_log_error(y_train, np.expm1(seed_oof_hgb).clip(min=0)):.5f} | "
+        f"Ridge: {root_mean_squared_log_error(y_train, np.expm1(seed_oof_ridge).clip(min=0)):.5f}"
     )
 
-print("\n--- Overall OOF RMSLE ---")
+print("\n--- Multi-Seed Overall OOF RMSLE ---")
 print(f"XGBoost : {root_mean_squared_log_error(y_train, np.expm1(oof_xgb).clip(min=0)):.5f}")
 print(f"LightGBM: {root_mean_squared_log_error(y_train, np.expm1(oof_lgb).clip(min=0)):.5f}")
-print(f"HGB: {root_mean_squared_log_error(y_train, np.expm1(oof_hgb).clip(min=0)):.5f}")
+print(f"HGB     : {root_mean_squared_log_error(y_train, np.expm1(oof_hgb).clip(min=0)):.5f}")
+print(f"Ridge   : {root_mean_squared_log_error(y_train, np.expm1(oof_ridge).clip(min=0)):.5f}")
 
 best_score = float("inf")
-best_weights = (1.0, 0.0, 0.0)
+best_weights = (1.0, 0.0, 0.0, 0.0)
 
-for w1 in np.linspace(0, 1, 51):
-    for w2 in np.linspace(0, 1 - w1, 51):
-        w3 = max(0.0, 1.0 - w1 - w2)
-        blend_log = w1 * oof_xgb + w2 * oof_lgb + w3 * oof_hgb
-        score = root_mean_squared_log_error(y_train, np.expm1(blend_log).clip(min=0))
-        if score < best_score:
-            best_score = score
-            best_weights = (w1, w2, w3)
+steps = np.linspace(0, 1, 51)
+for w1 in steps:
+    for w2 in steps:
+        if w1 + w2 > 1.0:
+            break
+        for w3 in steps:
+            if w1 + w2 + w3 > 1.0:
+                break
+            w4 = max(0.0, 1.0 - w1 - w2 - w3)
+            blend_log = w1 * oof_xgb + w2 * oof_lgb + w3 * oof_hgb + w4 * oof_ridge
+            score = root_mean_squared_log_error(y_train, np.expm1(blend_log).clip(min=y_train.min()))
+            if score < best_score:
+                best_score = score
+                best_weights = (w1, w2, w3, w4)
 
-w_xgb, w_lgb, w_hgb = best_weights
-print(f"\nOptimal Weights -> XGB: {w_xgb:.2f}, LGB: {w_lgb:.2f}, HGB: {w_hgb:.2f}")
-print(f"Ensemble OOF RMSLE: {best_score:.5f}")
+w_xgb, w_lgb, w_hgb, w_ridge = best_weights
+print(f"\nOptimal Weights -> XGB: {w_xgb:.2f}, LGB: {w_lgb:.2f}, HGB: {w_hgb:.2f}, Ridge: {w_ridge:.2f}")
+print(f"4-Model Ensemble OOF RMSLE: {best_score:.5f}")
 
-# calcualate final test preds
-final_test_log = w_xgb * test_xgb + w_lgb * test_lgb + w_hgb * test_hgb
-preds = np.expm1(final_test_log).clip(min=0)
-# if y_test is not None:
-#     print(f"Test RMSLE: {root_mean_squared_log_error(y_test, preds):.5f}")
+# calculate test predictions
+final_test_log = (
+    w_xgb * test_xgb
+    + w_lgb * test_lgb
+    + w_hgb * test_hgb
+    + w_ridge * test_ridge
+)
+preds = np.expm1(final_test_log).clip(min=y_train.min())
 
 predictions = pd.DataFrame({"hours_spent" : preds},
                             index=test_data.project_id)
