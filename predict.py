@@ -13,6 +13,7 @@ from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.model_selection import KFold, StratifiedKFold
 from sklearn.linear_model import RidgeCV
 from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, QuantileTransformer, StandardScaler, TargetEncoder
+from tqdm import tqdm
 
 def add_features(train_df, test_df):
     train = train_df.copy()
@@ -35,21 +36,6 @@ def add_features(train_df, test_df):
             df['pct_commits_weekend'].fillna(0) + df['pct_commits_late_night'].fillna(0)
         ) * df['active_commit_days']
 
-        df['net_lines'] = df['lines_added_total'] - df['lines_deleted_total']
-        df['rewrite_intensity'] = (
-            df['lines_added_total'] + df['lines_deleted_total']
-        ) / (df['lines_of_code'] + 1)
-        df['non_first_commit_loc'] = df['lines_of_code'] * (
-            1.0 - df['pct_code_in_first_commit'].fillna(0)
-        )
-        df['effective_human_lines'] = (
-            df['lines_added_total']
-            * (1.0 - df['pct_code_in_first_commit'].fillna(0))
-            * (1.0 - df['pct_generic_commit_msgs'].fillna(0))
-        )
-        df['human_written_code_proxy'] = df['lines_added_total'] / (df['num_dependencies'] + 1)
-        df['loc_per_file'] = df['lines_of_code'] / (df['num_source_files'] + 1)
-
         mapped_lang_loc = df['primary_language'].map(lang_loc_med).fillna(global_loc_med)
         mapped_lang_com = df['primary_language'].map(lang_com_med).fillna(global_com_med)
         mapped_cat_loc = df['project_category'].map(cat_loc_med).fillna(global_loc_med)
@@ -57,19 +43,6 @@ def add_features(train_df, test_df):
         df['loc_vs_lang_median'] = df['lines_of_code'] / (mapped_lang_loc + 1)
         df['commits_vs_lang_median'] = df['num_commits'] / (mapped_lang_com + 1)
         df['loc_vs_cat_median'] = df['lines_of_code'] / (mapped_cat_loc + 1)
-
-        df['total_media_files'] = (
-            df['num_image_files'].fillna(0)
-            + df['num_audio_files'].fillna(0)
-            + df['num_3d_model_files'].fillna(0)
-        )
-        df['test_to_source_ratio'] = df['num_test_files'] / (df['num_source_files'] + 1)
-        df['readme_to_loc_ratio'] = df['readme_word_count'] / (df['lines_of_code'] + 1)
-        df['maintenance_activity'] = (
-            df['num_issues'].fillna(0)
-            + df['num_pull_requests'].fillna(0)
-            + df['num_releases'].fillna(0)
-        )
 
         for col in ['lines_of_code', 'lines_added_total', 'num_commits', 'stars', 'page_weight_kb']:
             df[f'log1p_{col}'] = np.log1p(df[col].clip(lower=0))
@@ -144,7 +117,6 @@ test_hgb = np.zeros(len(X_test))
 test_ridge = np.zeros(len(X_test))
 
 for seed in SEEDS:
-    print(f"\n========== Running Seed {seed} ==========")
     skf = StratifiedKFold(n_splits=N_SPLITS, shuffle=True, random_state=seed)
 
     seed_oof_xgb = np.zeros(len(X_train))
@@ -152,7 +124,7 @@ for seed in SEEDS:
     seed_oof_hgb = np.zeros(len(X_train))
     seed_oof_ridge = np.zeros(len(X_train))
 
-    for fold, (train_idx, val_idx) in enumerate(skf.split(X_train, y_bins), 1):
+    for fold, (train_idx, val_idx) in tqdm(enumerate(skf.split(X_train, y_bins), 1), desc=f"Seed {seed}: "):
         X_tr_raw = X_train.iloc[train_idx]
         X_va_raw = X_train.iloc[val_idx]
         y_tr_log = np.log1p(y_train.iloc[train_idx])
@@ -175,7 +147,7 @@ for seed in SEEDS:
 
         X_tr_proc = fold_prep.fit_transform(X_train_subset, y_tr_log)
         X_val_proc = fold_prep.transform(X_val_subset)
-        X_test_proc = fold_prep.transform(X_test)
+        X_test_proc = fold_prep.transform(X_test_subset)
 
         # xgboost model
         xgb = XGBRegressor(
@@ -201,15 +173,15 @@ for seed in SEEDS:
         lgb = LGBMRegressor(
             n_estimators=2500,
             learning_rate=0.02,
-            num_leaves=34,
-            max_depth=8,
-            min_child_samples=15,
-            subsample=0.7345974726252293,
+            num_leaves=37,
+            max_depth=7,
+            min_child_samples=10,
+            subsample=0.6547188170267949,
             subsample_freq=1,
-            colsample_bytree=0.6380294987468372,
-            reg_alpha=0.8048789579299498,
-            reg_lambda=0.7040111764449503,
-            min_split_gain=0.003861879366506991,
+            colsample_bytree=0.5528289608785577,
+            reg_alpha=0.09464400686024346,
+            reg_lambda=0.6909427452748969,
+            min_split_gain=0.15725257144563679,
             random_state=seed + fold,
             n_jobs=-1,
             verbose=-1
@@ -226,15 +198,15 @@ for seed in SEEDS:
         hgb = HistGradientBoostingRegressor(
             max_iter=2500,
             learning_rate=0.02,
-            max_leaf_nodes=34,
+            max_leaf_nodes=37,
             max_depth=8,
-            min_samples_leaf=60,
-            l2_regularization=14.096697905345273,
+            min_samples_leaf=18,
+            l2_regularization=5.123709210267449,
             early_stopping=True,
             validation_fraction=None,
             n_iter_no_change=50,
             random_state=seed + fold,
-            max_features=0.6234229685371419
+            max_features=0.40849830537553133
         )
         hgb.fit(X_tr_proc, y_tr_log, X_val=X_val_proc, y_val=y_val_log)
         seed_oof_hgb[val_idx] = hgb.predict(X_val_proc)
@@ -263,7 +235,7 @@ for seed in SEEDS:
         f"Ridge: {root_mean_squared_log_error(y_train, np.expm1(seed_oof_ridge).clip(min=0)):.5f}"
     )
 
-print("\n--- Multi-Seed Overall OOF RMSLE ---")
+print("\n--- Overall OOF RMSLE ---")
 print(f"XGBoost : {root_mean_squared_log_error(y_train, np.expm1(oof_xgb).clip(min=0)):.5f}")
 print(f"LightGBM: {root_mean_squared_log_error(y_train, np.expm1(oof_lgb).clip(min=0)):.5f}")
 print(f"HGB     : {root_mean_squared_log_error(y_train, np.expm1(oof_hgb).clip(min=0)):.5f}")
@@ -301,7 +273,7 @@ final_test_log = (
 )
 preds = np.expm1(final_test_log).clip(min=y_train.min())
 # if y_test is not None:
-#   print(f"Test RMSLE: {root_mean_squared_log_error(y_test, preds):.5f}")
+#     print(f"Test RMSLE: {root_mean_squared_log_error(y_test, preds):.5f}")
 
 predictions = pd.DataFrame({"hours_spent" : preds},
                             index=test_data.project_id)
