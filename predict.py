@@ -1,19 +1,25 @@
 import pandas as pd
 import numpy as np
-from sklearn.impute import SimpleImputer
-from sklearn.compose import ColumnTransformer
-from sklearn.pipeline import Pipeline
-from sklearn.impute import SimpleImputer
-from xgboost import XGBRegressor
-from sklearn.metrics import root_mean_squared_log_error
-from sklearn.base import clone
+from catboost import CatBoostRegressor
 from lightgbm import LGBMRegressor, early_stopping, log_evaluation
 from scipy.optimize import minimize
+from sklearn.base import clone
+from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import HistGradientBoostingRegressor
-from sklearn.model_selection import KFold, StratifiedKFold
+from sklearn.impute import SimpleImputer
 from sklearn.linear_model import RidgeCV
-from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, QuantileTransformer, StandardScaler, TargetEncoder
+from sklearn.metrics import root_mean_squared_log_error
+from sklearn.model_selection import KFold, StratifiedKFold
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import (
+    OneHotEncoder,
+    OrdinalEncoder,
+    QuantileTransformer,
+    StandardScaler,
+    TargetEncoder,
+)
 from tqdm import tqdm
+from xgboost import XGBRegressor
 
 def add_features(train_df, test_df):
     train = train_df.copy()
@@ -57,7 +63,7 @@ all_cols = [c for c in train_data.columns if c not in ['hours_spent', 'project_i
 X_train = train_data[all_cols]
 y_train = train_data["hours_spent"]
 X_test = test_data[all_cols]
-# y_test = test_data["hours_spent"]
+# y_test = test_data["hours_spent"] if "hours_spent" in test_data.columns else None
 
 categorical_cols = [
     'commit_cadence', 'primary_language', 'framework', 'uses_game_engine',
@@ -68,16 +74,18 @@ categorical_cols = [
     'is_multiplayer', 'mentions_ai_api', 'is_clone_or_tutorial',
     'is_forked_from_template'
 ]
-multi_cat_cols = ['commit_cadence', 'primary_language', 'framework', 'hosting_type', 'project_category'] # columns with string categories
-binary_cat_cols = [c for c in categorical_cols if c not in multi_cat_cols] # true/false columns
-# two special columns with string categories that increase in magnitude
+multi_cat_cols = ['commit_cadence', 'primary_language', 'framework', 'hosting_type', 'project_category']
+binary_cat_cols = [c for c in categorical_cols if c not in multi_cat_cols]
 prior_projects = ['author_prior_projects']
 acc_years = ['author_account_age_years']
-sample_tr, _ = add_features(X_train.iloc[:5], X_test.iloc[:5])
-excluded_cols = set(categorical_cols + prior_projects + acc_years)
-numerical_cols = [col for col in sample_tr.columns if col not in excluded_cols] # columns with numbers
 
-# preprocessor for data
+# All columns CatBoost should treat as native categoricals
+cb_cat_cols = categorical_cols + prior_projects + acc_years
+
+sample_tr, _ = add_features(X_train.iloc[:5], X_test.iloc[:5])
+excluded_cols = set(cb_cat_cols)
+numerical_cols = [col for col in sample_tr.columns if col not in excluded_cols]
+
 preprocessor = ColumnTransformer(
     transformers=[
         ('num', SimpleImputer(strategy='median'), numerical_cols),
@@ -88,33 +96,41 @@ preprocessor = ColumnTransformer(
         ('multi', TargetEncoder(
             target_type="continuous",
             smooth=10.0,
-            cv=KFold(n_splits=10, shuffle=True, random_state=42)
+            cv=KFold(n_splits=5, shuffle=True, random_state=42)
         ), multi_cat_cols),
         ('pp', Pipeline(steps=[
             ('imputer', SimpleImputer(strategy='most_frequent')),
             ('encoder', OrdinalEncoder(categories=[["0", "1-2", "3-5", "6+"]], handle_unknown='use_encoded_value', unknown_value=-1))
         ]), prior_projects),
         ('ay', Pipeline(steps=[
-                    ('imputer', SimpleImputer(strategy='most_frequent')),
-                    ('encoder', OrdinalEncoder(categories=[["<1", "1-2", "3-5", "6+"]], handle_unknown='use_encoded_value', unknown_value=-1))
+            ('imputer', SimpleImputer(strategy='most_frequent')),
+            ('encoder', OrdinalEncoder(categories=[["<1", "1-2", "3-5", "6+"]], handle_unknown='use_encoded_value', unknown_value=-1))
         ]), acc_years),
     ]
 )
 
+def prep_for_catboost(df, cat_cols):
+    """Converts categorical columns to strings so CatBoost handles NaNs cleanly."""
+    df_cb = df.copy()
+    for col in cat_cols:
+        df_cb[col] = df_cb[col].fillna("Missing").astype(str)
+    return df_cb
+
 SEEDS = [42, 2026, 777]
-N_SPLITS = 10
+N_SPLITS = 5
 y_bins = pd.qcut(np.log1p(y_train), q=15, labels=False, duplicates="drop")
 
-# create empty variables, results will be averaged across all seeds
 oof_xgb = np.zeros(len(X_train))
 oof_lgb = np.zeros(len(X_train))
 oof_hgb = np.zeros(len(X_train))
 oof_ridge = np.zeros(len(X_train))
+oof_cb = np.zeros(len(X_train))
 
 test_xgb = np.zeros(len(X_test))
 test_lgb = np.zeros(len(X_test))
 test_hgb = np.zeros(len(X_test))
 test_ridge = np.zeros(len(X_test))
+test_cb = np.zeros(len(X_test))
 
 for seed in SEEDS:
     skf = StratifiedKFold(n_splits=N_SPLITS, shuffle=True, random_state=seed)
@@ -123,14 +139,15 @@ for seed in SEEDS:
     seed_oof_lgb = np.zeros(len(X_train))
     seed_oof_hgb = np.zeros(len(X_train))
     seed_oof_ridge = np.zeros(len(X_train))
+    seed_oof_cb = np.zeros(len(X_train))
 
-    for fold, (train_idx, val_idx) in tqdm(enumerate(skf.split(X_train, y_bins), 1), desc=f"Seed {seed}: "):
+    for fold, (train_idx, val_idx) in tqdm(enumerate(skf.split(X_train, y_bins), 1), total=N_SPLITS, desc=f"Seed {seed}"):
         X_tr_raw = X_train.iloc[train_idx]
         X_va_raw = X_train.iloc[val_idx]
         y_tr_log = np.log1p(y_train.iloc[train_idx])
         y_val_log = np.log1p(y_train.iloc[val_idx])
 
-        # fold-specific group medians
+        # Fold-specific group medians
         X_train_subset, X_val_subset = add_features(X_tr_raw, X_va_raw)
         _, X_test_subset = add_features(X_tr_raw, X_test)
 
@@ -141,15 +158,7 @@ for seed in SEEDS:
         X_val_proc = fold_prep.transform(X_val_subset)
         X_test_proc = fold_prep.transform(X_test_subset)
 
-        fold_prep = clone(preprocessor)
-        # update TargetEncoder to match the outer seed, just in case
-        fold_prep.set_params(multi__cv=KFold(n_splits=N_SPLITS, shuffle=True, random_state=seed))
-
-        X_tr_proc = fold_prep.fit_transform(X_train_subset, y_tr_log)
-        X_val_proc = fold_prep.transform(X_val_subset)
-        X_test_proc = fold_prep.transform(X_test_subset)
-
-        # xgboost model
+        # 1. XGBoost
         xgb = XGBRegressor(
             n_estimators=2500,
             learning_rate=0.02,
@@ -169,7 +178,7 @@ for seed in SEEDS:
         seed_oof_xgb[val_idx] = xgb.predict(X_val_proc)
         test_xgb += xgb.predict(X_test_proc) / (N_SPLITS * len(SEEDS))
 
-        # lightgbm model
+        # 2. LightGBM
         lgb = LGBMRegressor(
             n_estimators=2500,
             learning_rate=0.02,
@@ -194,7 +203,7 @@ for seed in SEEDS:
         seed_oof_lgb[val_idx] = lgb.predict(X_val_proc)
         test_lgb += lgb.predict(X_test_proc) / (N_SPLITS * len(SEEDS))
 
-        # hgb model
+        # 3. HistGradientBoosting
         hgb = HistGradientBoostingRegressor(
             max_iter=2500,
             learning_rate=0.02,
@@ -212,7 +221,7 @@ for seed in SEEDS:
         seed_oof_hgb[val_idx] = hgb.predict(X_val_proc)
         test_hgb += hgb.predict(X_test_proc) / (N_SPLITS * len(SEEDS))
 
-        # ridgeCV model
+        # 4. RidgeCV
         ridge_pipe = Pipeline([
             ('qt', QuantileTransformer(n_quantiles=min(500, len(X_tr_proc)), output_distribution='normal', random_state=seed)),
             ('scaler', StandardScaler()),
@@ -222,17 +231,43 @@ for seed in SEEDS:
         seed_oof_ridge[val_idx] = ridge_pipe.predict(X_val_proc)
         test_ridge += ridge_pipe.predict(X_test_proc) / (N_SPLITS * len(SEEDS))
 
+        # 5. CatBoost (using native categorical features on the engineered DataFrames)
+        X_tr_cb = prep_for_catboost(X_train_subset, cb_cat_cols)
+        X_va_cb = prep_for_catboost(X_val_subset, cb_cat_cols)
+        X_te_cb = prep_for_catboost(X_test_subset, cb_cat_cols)
+
+        cb = CatBoostRegressor(
+            iterations=3000,
+            learning_rate=0.025,
+            depth=6,
+            l2_leaf_reg=5.0,
+            random_strength=1.0,
+            subsample=0.8,
+            cat_features=cb_cat_cols,
+            loss_function="RMSE",
+            eval_metric="RMSE",
+            early_stopping_rounds=50,
+            random_seed=seed + fold,
+            thread_count=-1,
+            verbose=False
+        )
+        cb.fit(X_tr_cb, y_tr_log, eval_set=(X_va_cb, y_val_log), use_best_model=True)
+        seed_oof_cb[val_idx] = cb.predict(X_va_cb)
+        test_cb += cb.predict(X_te_cb) / (N_SPLITS * len(SEEDS))
+
     oof_xgb += seed_oof_xgb / len(SEEDS)
     oof_lgb += seed_oof_lgb / len(SEEDS)
     oof_hgb += seed_oof_hgb / len(SEEDS)
     oof_ridge += seed_oof_ridge / len(SEEDS)
+    oof_cb += seed_oof_cb / len(SEEDS)
 
     print(
         f"Seed {seed} OOF | "
         f"XGB: {root_mean_squared_log_error(y_train, np.expm1(seed_oof_xgb).clip(min=0)):.5f} | "
         f"LGB: {root_mean_squared_log_error(y_train, np.expm1(seed_oof_lgb).clip(min=0)):.5f} | "
         f"HGB: {root_mean_squared_log_error(y_train, np.expm1(seed_oof_hgb).clip(min=0)):.5f} | "
-        f"Ridge: {root_mean_squared_log_error(y_train, np.expm1(seed_oof_ridge).clip(min=0)):.5f}"
+        f"Ridge: {root_mean_squared_log_error(y_train, np.expm1(seed_oof_ridge).clip(min=0)):.5f} | "
+        f"CB: {root_mean_squared_log_error(y_train, np.expm1(seed_oof_cb).clip(min=0)):.5f}"
     )
 
 print("\n--- Overall OOF RMSLE ---")
@@ -240,41 +275,33 @@ print(f"XGBoost : {root_mean_squared_log_error(y_train, np.expm1(oof_xgb).clip(m
 print(f"LightGBM: {root_mean_squared_log_error(y_train, np.expm1(oof_lgb).clip(min=0)):.5f}")
 print(f"HGB     : {root_mean_squared_log_error(y_train, np.expm1(oof_hgb).clip(min=0)):.5f}")
 print(f"Ridge   : {root_mean_squared_log_error(y_train, np.expm1(oof_ridge).clip(min=0)):.5f}")
+print(f"CatBoost: {root_mean_squared_log_error(y_train, np.expm1(oof_cb).clip(min=0)):.5f}")
 
-# calculate weighting for model results
-best_score = float("inf")
-best_weights = (1.0, 0.0, 0.0, 0.0)
+# Optimize 5-model blend weights via SLSQP
+oof_matrix = np.column_stack([oof_xgb, oof_lgb, oof_hgb, oof_ridge, oof_cb])
+test_matrix = np.column_stack([test_xgb, test_lgb, test_hgb, test_ridge, test_cb])
 
-steps = np.linspace(0, 1, 51)
-for w1 in steps:
-    for w2 in steps:
-        if w1 + w2 > 1.0:
-            break
-        for w3 in steps:
-            if w1 + w2 + w3 > 1.0:
-                break
-            w4 = max(0.0, 1.0 - w1 - w2 - w3)
-            blend_log = w1 * oof_xgb + w2 * oof_lgb + w3 * oof_hgb + w4 * oof_ridge
-            score = root_mean_squared_log_error(y_train, np.expm1(blend_log).clip(min=y_train.min()))
-            if score < best_score:
-                best_score = score
-                best_weights = (w1, w2, w3, w4)
+def blend_loss(weights):
+    blend_log = oof_matrix @ weights
+    return root_mean_squared_log_error(y_train, np.expm1(blend_log).clip(min=y_train.min()))
 
-w_xgb, w_lgb, w_hgb, w_ridge = best_weights
-print(f"\nOptimal Weights -> XGB: {w_xgb:.2f}, LGB: {w_lgb:.2f}, HGB: {w_hgb:.2f}, Ridge: {w_ridge:.2f}")
-print(f"4-Model Ensemble OOF RMSLE: {best_score:.5f}")
-
-# calculate test predictions
-final_test_log = (
-    w_xgb * test_xgb
-    + w_lgb * test_lgb
-    + w_hgb * test_hgb
-    + w_ridge * test_ridge
+res = minimize(
+    blend_loss,
+    x0=np.ones(5) / 5,
+    bounds=[(0, 1)] * 5,
+    constraints={'type': 'eq', 'fun': lambda w: np.sum(w) - 1.0},
+    method='SLSQP'
 )
+
+w_xgb, w_lgb, w_hgb, w_ridge, w_cb = res.x
+print(f"\nOptimal Weights -> XGB: {w_xgb:.3f}, LGB: {w_lgb:.3f}, HGB: {w_hgb:.3f}, Ridge: {w_ridge:.3f}, CB: {w_cb:.3f}")
+print(f"5-Model Ensemble OOF RMSLE: {res.fun:.5f}")
+
+# Calculate final test predictions
+final_test_log = test_matrix @ res.x
 preds = np.expm1(final_test_log).clip(min=y_train.min())
 # if y_test is not None:
 #     print(f"Test RMSLE: {root_mean_squared_log_error(y_test, preds):.5f}")
 
-predictions = pd.DataFrame({"hours_spent" : preds},
-                            index=test_data.project_id)
+predictions = pd.DataFrame({"hours_spent": preds}, index=test_data.project_id)
 predictions.to_csv("predictions.csv")
