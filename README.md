@@ -1,7 +1,13 @@
 # Haggle Week 1 Submission
 Haggle is a machine learning competition under Hack Club, and also my first experience with machine learning! Hilariously, my familiarity with deep learning is not helping me much here. 
 
-Currently, I'm using the XGBRegressor to predict the hours a reviewer will assign a Hack Club project after it has shipped. This first submission is meant to be a baseline for further improvements and learning. So far, I've learned a lot about imputers and encoders, and my next step is to read about the models that XGBoost offers, to refine this model. 
+Currently, I'm using a blend of 5 models to predict the number of hours a reviewer will assign a project based on a variety of statistics.
 
 ## Instructions
-You can use this model by running predict.py next to two .csv files: train.csv and test.csv.
+You can use this model by first downloading everything in requirements.txt, then running predict.py next to two .csv files: train.csv and test.csv. You should run this project with Python 3.13. An example of how to do this is below:
+
+```
+cd haggle-week-1
+pip3 install requirements.txt
+python3 predict.py
+```
